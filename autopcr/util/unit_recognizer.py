@@ -5,8 +5,9 @@ import pickle
 from collections import OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import combinations
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, OrderedDict as OrderedDictType
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple, TypeVar, OrderedDict as OrderedDictType
 
 import cv2
 import numpy as np
@@ -15,6 +16,11 @@ from dataclasses_json import dataclass_json
 
 from ..constants import CACHE_DIR
 from ..db.imagemgr import instance as imagemgr
+
+PortraitBox = Tuple[int, int, int, int]
+TeamBoxes = Tuple[PortraitBox, ...]
+UnitMatch = Tuple[int, int, str, int]
+Box = TypeVar('Box', bound=Sequence[int])
 
 @dataclass_json
 @dataclass
@@ -97,8 +103,8 @@ class UnitRecognizer:
         return hist
 
     @staticmethod
-    def _group_boxes_by_y(boxes: List[List[int]], y_tol: int) -> List[List[List[int]]]:
-        grouped_rows: List[Tuple[float, List[List[int]]]] = []
+    def _group_boxes_by_y(boxes: Iterable[Box], y_tol: float) -> List[List[Box]]:
+        grouped_rows: List[Tuple[float, List[Box]]] = []
         for box in sorted(boxes, key=lambda b: b[1]):
             cy = box[1] + box[3] / 2
             placed = False
@@ -127,7 +133,7 @@ class UnitRecognizer:
         return chunk[start:start + max_count]
 
     @staticmethod
-    def _icon_crop_with_pad(img: Image.Image, box: List[int], pad: int = 2) -> Image.Image:
+    def _icon_crop_with_pad(img: Image.Image, box: Sequence[int], pad: int = 2) -> Image.Image:
         x, y, w, h = box
         if w > 2 * pad and h > 2 * pad:
             return img.crop((x + pad, y + pad, x + w - pad, y + h - pad))
@@ -809,7 +815,129 @@ class UnitRecognizer:
 
         return []
 
-    async def _render_recognition(self, img: Image.Image, rows: List[List[List[int]]], debug: bool = False, d_file: str = "") -> Tuple[List[List[int]], str]:
+    @classmethod
+    def _team_windows(cls, boxes: Iterable[Sequence[int]]) -> Iterator[TeamBoxes]:
+        """Find five similarly sized, regularly spaced portraits in each visual row."""
+        by_height = []
+        for box in sorted(set(map(tuple, boxes)), key=lambda box: (-box[3], box[1], box[0])):
+            for group in by_height:
+                if box[3] >= group[0][3] * 0.8:
+                    group.append(box)
+                    break
+            else:
+                by_height.append([box])
+
+        for group in by_height:
+            if len(group) < 5:
+                continue
+            height = np.median([box[3] for box in group])
+            for row in cls._group_boxes_by_y(group, height * 0.22):
+                # Nested contours can describe the same portrait. Keep the outer box.
+                unique = []
+                for box in sorted(row, key=lambda box: box[2] * box[3], reverse=True):
+                    x, _, w, _ = box
+                    if all(abs(x + w / 2 - (bx + bw / 2)) > min(w, bw) / 2 for bx, _, bw, _ in unique):
+                        unique.append(box)
+                unique.sort(key=lambda box: box[0])
+                for start in range(len(unique) - 4):
+                    team = tuple(unique[start:start + 5])
+                    widths = [box[2] for box in team]
+                    if max(widths) > min(widths) * 1.25:
+                        continue
+                    centers = [x + w / 2 for x, _, w, _ in team]
+                    gaps = [right - left for left, right in zip(centers, centers[1:])]
+                    width = np.median(widths)
+                    if 0.75 * width <= min(gaps) <= max(gaps) <= 1.65 * width and max(gaps) <= min(gaps) * 1.3:
+                        yield team
+
+    def _team_candidates(self, img: Image.Image) -> Iterator[TeamBoxes]:
+        gray = np.asarray(img.convert('L'))
+        # In guide tables the light dividers separate even tightly packed portraits. Use
+        # both levels so bright portraits can survive without merging neighbouring cells.
+        for threshold in (220, 245):
+            contours, _ = cv2.findContours(cv2.inRange(gray, 0, threshold), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+            boxes = []
+            for contour in contours:
+                x, y, w, h = cv2.boundingRect(contour)
+                if min(w, h) >= 20 and 0.8 <= w / h <= 1.2 and cv2.contourArea(contour) >= w * h * 0.55:
+                    boxes.append((x, y, w, h))
+            yield from self._team_windows(boxes)
+
+        # The projection detector also works with game cards and uneven backgrounds.
+        yield from self._team_windows(box for row in self._detect_rows_modern(img) for box in row)
+
+    @staticmethod
+    def _teams_overlap(first: TeamBoxes, second: TeamBoxes) -> bool:
+        # Alternate detectors and shifted five-card windows can share portraits.
+        return any(
+            abs(x + w / 2 - bx - bw / 2) < min(w, bw) / 2
+            and abs(y + h / 2 - by - bh / 2) < min(h, bh) / 2
+            for x, y, w, h in first for bx, by, bw, bh in second
+        )
+
+    async def _recognize_team_portrait(self, img: Image.Image) -> UnitMatch:
+        match = await self.recognize_unit(img)
+        if match[3] >= 80:
+            return match
+        # Level text and in-game frames can knock the correct avatar out of the
+        # histogram shortlist. A second pass also considers the image hash and scale.
+        alternate = await self.recognize_unit_old(img)
+        return alternate if alternate[0] and alternate[3] > match[3] else match
+
+    @classmethod
+    def _select_teams(cls, ranked: List[Tuple[int, TeamBoxes]]) -> List[TeamBoxes]:
+        if not ranked:
+            return []
+        anchors: Dict[PortraitBox, List[Tuple[int, TeamBoxes]]] = {}
+        for score, team in ranked:
+            anchors.setdefault(team[0], []).append((score, team))
+        height = np.median([box[3] for box in anchors])
+        selected = []
+        for row in cls._group_boxes_by_y(anchors, height * 0.22):
+            candidates = [(score, team) for box in row for score, team in anchors[box]
+                          if not any(cls._teams_overlap(team, other) for other in selected)]
+            if not candidates:
+                continue
+            # A strong window straddling two adjacent teams must not displace both.
+            pairs = ((score + other_score, (team, other))
+                     for (score, team), (other_score, other) in combinations(candidates, 2)
+                     if not cls._teams_overlap(team, other))
+            best_pair = max(pairs, key=lambda item: item[0], default=None)
+            if best_pair is not None:
+                selected.extend(sorted(best_pair[1], key=lambda team: team[0][0]))
+            else:
+                selected.append(max(candidates, key=lambda item: item[0])[1])
+        return selected
+
+    async def recognize_teams(self, image: Image.Image, debug: bool = False, d_file: str = "") -> Tuple[List[List[int]], str]:
+        """Recognize complete formations for the one-click team command."""
+        img = image.convert('RGBA')
+        matches: Dict[PortraitBox, UnitMatch] = {}
+        ranked: List[Tuple[int, TeamBoxes]] = []
+
+        async def score(teams: Iterable[TeamBoxes]):
+            for team in dict.fromkeys(teams):
+                for box in team:
+                    if box not in matches:
+                        matches[box] = await self._recognize_team_portrait(self._icon_crop_with_pad(img, box))
+                portraits = [matches[box] for box in team]
+                uids = {uid for uid, _, _, _ in portraits if uid}
+                if len(uids) == 5:
+                    ranked.append((sum(match[3] for match in portraits), team))
+
+        await score(self._team_candidates(img))
+        if not ranked:
+            await score(tuple(map(tuple, row)) for row in await self._detect_rows_legacy(img) if len(row) == 5)
+
+        rows = self._select_teams(ranked)
+        if not rows:
+            return [], ""
+        return await self._render_recognition(img, rows, debug, d_file, matches=matches)
+
+    async def _render_recognition(
+        self, img: Image.Image, rows: Sequence[Sequence[Sequence[int]]],
+        debug: bool = False, d_file: str = "", *, matches: Optional[Dict[PortraitBox, UnitMatch]] = None,
+    ) -> Tuple[List[List[int]], str]:
         arr_uids_final = []
 
         outp_img = img.copy()
@@ -833,7 +961,8 @@ class UnitRecognizer:
                 rx, ry, rw, rh = rec
                 cell_crop = self._icon_crop_with_pad(img, rec, pad=2)
 
-                uid, star, name, score = await self.recognize_unit(cell_crop)
+                match = matches.get(tuple(rec)) if matches is not None else None
+                uid, star, name, score = match if match is not None else await self.recognize_unit(cell_crop)
 
                 if debug:
                     print(f"Recognized: {name} (ID: {uid}), score: {score}")
@@ -852,12 +981,13 @@ class UnitRecognizer:
                 compare_img.paste(cell_resize, (pos_x, pos_y))
 
                 if uid != 0:
+                    # The match is usable even if the comparison icon cannot be loaded.
+                    row_uids.append(uid)
                     try:
                         icon_bytes = await imagemgr.unit_icon(uid, star)
                         if icon_bytes:
                             icon = icon_bytes.convert("RGBA").resize((64, 64))
                             compare_img.paste(icon, (pos_x, pos_y + 64), icon)
-                            row_uids.append(uid)
                     except Exception as e:
                         if debug:
                             print(f"Icon load failed: {e}")

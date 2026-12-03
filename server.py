@@ -1212,7 +1212,8 @@ async def ocr_team(botev: BotEvent):
         except Exception as e:
             await botev.send(f"图片{id+1}下载失败: {e}")
             continue
-        box, s = await unit_recognizer.recognize(image)
+        with image:
+            box, s = await unit_recognizer.recognize_teams(image)
         await botev.send(f"图片{id+1}识别结果: {s}")
         if not box:
             await botev.send(f"图片{id+1}未识别到任何队伍！")
