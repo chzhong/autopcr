@@ -1,9 +1,9 @@
 from abc import abstractmethod
 from collections import Counter
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Iterator, List, Tuple
 
-from ...model.common import ShopInfo
+from ...model.common import ShopInfo, ShopItem
 from ...model.custom import ItemType
 from ..modulebase import *
 from ..config import *
@@ -361,8 +361,18 @@ class clanbattle_shop(shop_buyer):
 
 
 class master_shop_buyer(Module):
+    def coin_limit(self) -> int:
+        return 0
+
+    @staticmethod
+    def available_items(shop: ShopInfo) -> Iterator[Tuple[ShopItem, int]]:
+        for item in shop.item_list or []:
+            remaining = (item.stock_count or 0) - (item.purchase_count or 0)
+            if not item.sold and remaining > 0:
+                yield item, remaining
+
     @abstractmethod
-    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> List: ...
+    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> Iterator[Tuple[ShopItem, int]]: ...
 
     async def do_task(self, client: pcrclient):
         shop_id = eSystemId.COUNTER_STOP_SHOP
@@ -372,50 +382,78 @@ class master_shop_buyer(Module):
         if not master_shop:
             raise SkipError("大师店未开启")
 
-        items = self.get_buy_items(master_shop, client)
-        cost = sum((item.stock_count - item.purchase_count) * item.price.currency_num for item in items)
         golds = client.data.get_shop_gold(shop_id)
+        limit = self.coin_limit()
+        if golds < limit:
+            raise SkipError(f"大师币{golds}低于货币阈值{limit}，跳过购买")
+
+        items = list(self.get_buy_items(master_shop, client))
+        if not items:
+            raise SkipError("大师币商店没有符合条件的可购商品")
+
+        cost = sum(count * item.price.currency_num for item, count in items)
         if cost > golds:
             raise AbortError(f"大师币不足{golds}<{cost}")
 
-        buy = Counter({item.slot_id: item.stock_count - item.purchase_count
-            for item in items
-        })
-
+        buy = Counter({item.slot_id: count for item, count in items})
         ret = await client.shop_buy_bulk(shop_id, buy)
         msg = await client.serlize_reward(ret.purchase_list)
         self._log(f"花费{cost}大师币购买了:\n{msg}")
 
+@singlechoice('master_shop_buy_coin_limit', '货币阈值', 0, [0, 10000, 50000, 100000, 200000])
+@UnitListConfig('master_shop_exclude_units', '排除角色')
+@booltype('master_shop_buy_memory_auto', '自动按缺口购买', False)
 @singlechoice('master_shop_buy_memory_count_limit', "记忆碎片盈余值", 0, [0, 10, 20, 40, 120])
 @LimitUnitListConfig('master_shop_buy_memory_ids', "记忆碎片")
-@description('购买大师币商店的指定记忆碎片，直到碎片盈余超过阈值')
+@description('手动选中的碎片在盈余不足时买完库存；自动按缺口只补足所需份数。排除角色优先。购买前大师币低于货币阈值时跳过。')
 @name('记忆碎片购买')
 @default(False)
 class master_shop(master_shop_buyer):
-    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> List:
-        master_memory_ids = self.get_config('master_shop_buy_memory_ids')
-        target_memory = set(db.unit_to_memory[i] for i in master_memory_ids)
-        memory_demand_gap = client.data.get_memory_demand_gap()
-        master_shop_buy_memory_count_limit = self.get_config('master_shop_buy_memory_count_limit')
-        target_memory = {item_id for item_id in target_memory if -memory_demand_gap
-            [(eInventoryType.Item, item_id)] < master_shop_buy_memory_count_limit}
-        if not target_memory:
-            raise SkipError("指定记忆碎片盈余值均满足")
-        items = [item for item in shop.item_list if item.item_id in target_memory and
-            not item.sold]
-        if not items:
-            raise SkipError("需购买的碎片已售罄")
-        return items
+    def coin_limit(self) -> int:
+        return self.get_config('master_shop_buy_coin_limit')
 
-@description('购买大师币商店里的属性材料')
+    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> Iterator[Tuple[ShopItem, int]]:
+        manual_units = self.get_config('master_shop_buy_memory_ids')
+        auto = self.get_config('master_shop_buy_memory_auto')
+        if not manual_units and not auto:
+            return
+
+        memory_by_unit = db.unit_to_memory
+        excluded = {memory_by_unit[unit] for unit in self.get_config('master_shop_exclude_units')
+                    if unit in memory_by_unit}
+        gap = Counter(client.data.get_memory_demand_gap())
+        surplus = self.get_config('master_shop_buy_memory_count_limit')
+        manual = {memory_by_unit[unit] for unit in manual_units if unit in memory_by_unit
+                  and -gap[(eInventoryType.Item, memory_by_unit[unit])] < surplus}
+
+        for item, remaining in self.available_items(shop):
+            token = (item.type, item.item_id)
+            if not db.is_unit_memory(token) or item.item_id in excluded:
+                continue
+            if item.item_id in manual:
+                yield item, remaining
+            elif auto and gap[token] > 0 and (item.num or 0) > 0:
+                # 每个货位按整份购买，下一货位只补尚未覆盖的缺口。
+                count = min(remaining, (gap[token] + item.num - 1) // item.num)
+                gap[token] -= count * item.num
+                yield item, count
+
+@booltype('master_shop_buy_heart_piece', '购买心碎', False)
+@booltype('master_shop_buy_divine_amulet', '购买母猪石', True)
+@description('购买大师币商店的属性材料，可额外购买公主之心碎片和女神的秘石')
 @name('属性材料购买')
 @default(True)
 class master_shop_talent(master_shop_buyer):
-    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> List:
-        items = [item for item in shop.item_list if db.is_talent_material((item.type, item.item_id)) and not item.sold]
-        if not items:
-            raise SkipError("属性材料已售罄")
-        return items
+    def get_buy_items(self, shop: ShopInfo, client: pcrclient) -> Iterator[Tuple[ShopItem, int]]:
+        extra = set()
+        if self.get_config('master_shop_buy_heart_piece'):
+            extra.add(db.xinsui)
+        if self.get_config('master_shop_buy_divine_amulet'):
+            extra.add((eInventoryType.Item, 90005))
+        for item, remaining in self.available_items(shop):
+            token = (item.type, item.item_id)
+            if db.is_talent_material(token) or token in extra:
+                yield item, remaining
 
 
 @description('购买探险商店中的白金扭蛋券购买')
