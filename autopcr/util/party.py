@@ -11,7 +11,7 @@ PARTY_LABEL_IDS = {
         '好友对战', '训练场', '次元断层', '斗技场', '深域关卡', '深渊讨伐战',
     ))
 }
-DEFAULT_PARTY_LABEL = '行会'
+DEFAULT_PARTY_LABEL = '自动'
 PARTY_LABEL_CHOICES = [*PARTY_LABEL_IDS, '自动']
 PARTY_LABEL_ALIASES = {
     '会战': '行会', '公会战': '行会', '工会战': '行会',
@@ -43,7 +43,7 @@ def normalize_party_label(label: str) -> str:
 def party_label_id(label: str, title: str) -> int:
     if label == '自动':
         label = next((match for pattern, match in _AUTO_LABEL_RULES if re.search(pattern, title, re.I)),
-                     DEFAULT_PARTY_LABEL)
+                     '行会')
     return PARTY_LABEL_IDS[label]
 
 

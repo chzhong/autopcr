@@ -36,7 +36,7 @@ class PartyCommandTest(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 command = parse_party_command('一键编队 ' + arguments, arguments.split())
                 self.assertEqual(command.teams_text, expected)
-                self.assertEqual((command.tab, command.slot, command.label), (1, 1, '行会'))
+                self.assertEqual((command.tab, command.slot, command.label), (1, 1, '自动'))
 
     def test_rejects_invalid_header(self):
         for arguments in ('6 1', '1 21', '3 1 不存在的标签'):
@@ -102,7 +102,12 @@ class PartyModuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([req.party_label_type for req in self.requests()], list(range(len(LABELS))))
         self.assertEqual([req.party_name for req in self.requests()], [f'测试{i}' for i in range(len(LABELS))])
         config = module.get_config_instance('set_my_party2_label')
-        self.assertEqual((config.default, config.candidates), ('行会', [*LABELS, '自动']))
+        self.assertEqual((config.default, config.candidates), ('自动', [*LABELS, '自动']))
+
+    async def test_default_detects_label_and_explicit_clan_setting_is_kept(self):
+        await self.module('防守 黑猫\n临时队 黑猫').do_task(self.client)
+        await self.module('防守 黑猫', set_my_party2_label='行会').do_task(self.client)
+        self.assertEqual([req.party_label_type for req in self.requests()], [3, 4, 4])
 
     async def test_default_alias_auto_override_stars_and_cross_tab_reset(self):
         module = self.module('\n队伍:自动 3黑猫\nRESET 2\n盲打 黑猫', party_start_num2=19,

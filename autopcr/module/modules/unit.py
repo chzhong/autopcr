@@ -1232,7 +1232,7 @@ class SetMyParty(UnitController):
             if tab_number >= 6:
                 raise AbortError("队伍数量超过上限")
             saved_units = await self._set_team(client, tab_number, party_number, title, units, stars,
-                                               PARTY_LABEL_IDS[DEFAULT_PARTY_LABEL])
+                                               PARTY_LABEL_IDS['行会'])
             if saved_units is None:
                 continue
             relative_unit.update(saved_units)
