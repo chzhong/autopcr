@@ -1,7 +1,6 @@
 from collections import Counter
 from typing import Any, Callable, Coroutine, Dict, List, Tuple, Union
 from pathlib import Path
-import re
 
 from .autopcr.util import aiorequests
 from .autopcr.module.accountmgr import BATCHINFO, AccountBatch, TaskResultInfo
@@ -31,6 +30,7 @@ from quart_rate_limiter import RateLimiter
 from quart_compress import Compress
 import secrets
 from .autopcr.util.pcr_data import get_id_from_name
+from .autopcr.util.party import parse_party_command, party_command_tail
 import traceback
 from .autopcr.util.logger import instance as logger
 from .autopcr.constants import PUBLIC_ADDRESS as ENV_PUBLIC_ADDRESS, USE_HTTPS
@@ -74,7 +74,8 @@ sv_help = f"""
 - {prefix}公会支援 查询公会支援角色配置
 - {prefix}卡池 查看当前卡池
 - {prefix}编队 1 1 春妈 蝶妈 狗妈 水妈 礼妈 便捷设置编队
-- {prefix}一键编队 1 1 [拉满] 队名1 星级角色1 星级角色2 ... 星级角色5 队名2 星级角色1 星级角色2 设置多队编队，一行一个队伍
+- {prefix}一键编队[所有|账号名] <面板> <起始队伍> [标签|自动] [拉满]
+  一行一队，如「一王:行会 3黑猫 白猫」。默认行会。空行或 SKIP 跳过一队，CLEAR 或 RESET [数量] 清空队伍。
 - {prefix}半月刊 查看半月刊
 - {prefix}识图 [图片] 识别图片中的角色，返回一键编队文本
 - {prefix}免费十连 <卡池id> 卡池id来自【{prefix}卡池】
@@ -151,6 +152,8 @@ class HoshinoEvent(BotEvent):
                 self.at_sb.append(str(m.data['qq']))
             elif m.type == 'text':
                 text = m.data['text']
+                if self._raw_message and text and not (self._raw_message[-1].isspace() or text[0].isspace()):
+                    self._raw_message += ' '
                 self._raw_message += text
                 self._message += text.split()
             elif m.type == 'image':
@@ -355,6 +358,11 @@ def wrap_account(func):
         msg = await botev.message()
 
         alias = msg[0] if msg else ""
+        tool = kwargs.get('tool')
+        if tool is not None and tool.key == 'set_my_party2':
+            header, _, _ = party_command_tail(await botev.message_raw(), msg).partition('\n')
+            if not header.strip():
+                alias = ''
         all = False
 
         if alias == '所有':
@@ -426,7 +434,7 @@ def wrap_tool(func):
         for tool_name in sorted(tool_info, key=len, reverse=True):
             if tool.startswith(tool_name):
                 tool = tool_name
-                msg[0] = msg[0].lstrip(tool_name)
+                msg[0] = msg[0][len(tool_name):]
                 if not msg[0]:
                     del msg[0]
                 break
@@ -766,15 +774,6 @@ def is_args_exist(msg: List[str], key: str):
         msg.remove(key)
         return True
     return False
-
-def recover_text_by_tokens(raw_text: str, tokens: List[str]) -> str:
-    if not tokens:
-        return ""
-    pattern = r"\s+".join(re.escape(token) for token in tokens)
-    match = re.search(pattern, raw_text, flags=re.S)
-    if match:
-        return raw_text[match.start():match.end()]
-    return " ".join(tokens)
 
 @register_tool("公会支援", 'get_clan_support_unit')
 async def clan_support(botev: BotEvent):
@@ -1161,35 +1160,20 @@ async def free_gacha(botev: BotEvent):
 
 @register_tool("一键编队", "set_my_party2")
 async def set_my_party_multi(botev: BotEvent):
-    raw_msg = await botev.message_raw()
     msg = await botev.message()
-    party_start_num = 1
-    tab_start_num = 1
-    is_to_max = False
     try:
-        tab_start_num = int(msg[0])
-        del msg[0]
-    except:
-        pass
-    try:
-        party_start_num = int(msg[0])
-        del msg[0]
-    except:
-        pass
-    try:
-        is_to_max = is_args_exist(msg, '拉满')
-    except:
-        pass
+        command = parse_party_command(await botev.message_raw(), msg)
+    except ValueError as error:
+        return await botev.finish(str(error))
 
-    teams_text = recover_text_by_tokens(raw_msg, msg)
-    config = {
-        "tab_start_num2": tab_start_num,
-        "party_start_num2": party_start_num,
-        "set_my_party_text2": teams_text,
-        "set_my_party2_to_max": is_to_max,
-    }
     del msg[:]
-    return config
+    return {
+        'tab_start_num2': command.tab,
+        'party_start_num2': command.slot,
+        'set_my_party_text2': command.teams_text,
+        'set_my_party2_label': command.label,
+        'set_my_party2_to_max': command.to_max,
+    }
 
 # @register_tool("获取导入", "get_library_import_data")
 # async def get_library_import(botev: BotEvent):

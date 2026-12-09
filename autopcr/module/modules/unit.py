@@ -1,4 +1,6 @@
 from collections import Counter
+from dataclasses import dataclass
+from enum import Enum
 from typing import Set
 
 from ...util.linq import flow
@@ -12,7 +14,10 @@ from ...model.error import *
 from ...db.database import db
 from ...db.models import GrowthParameter, GrowthParameterUnique
 from ...model.enums import *
-from ...util.pcr_data import get_id_from_name
+from ...util.party import (
+    DEFAULT_PARTY_LABEL, PARTIES_PER_TAB, PARTY_LABEL_CHOICES, PARTY_LABEL_IDS, PARTY_TAB_COUNT,
+    normalize_party_label, parse_party_member, party_label_id,
+)
 from ...model.common import ChangeRarityUnit, ExtraEquipChangeSlot, ExtraEquipChangeUnit, GrowthParameterList, InventoryInfoPost, SkillLevelInfo, SkillLevelUpDetail, UnitData
 
 class UnitController(Module):
@@ -1224,56 +1229,64 @@ class SetMyParty(UnitController):
         relative_unit: Set[int] = set()
 
         for title, units, stars in teams:
-
             if tab_number >= 6:
                 raise AbortError("队伍数量超过上限")
-
-            if len(units) > 5:
-                self._warn(f"{title}角色数超过5个，忽略该队伍")
+            saved_units = await self._set_team(client, tab_number, party_number, title, units, stars,
+                                               PARTY_LABEL_IDS[DEFAULT_PARTY_LABEL])
+            if saved_units is None:
                 continue
-            if len(units) < 1:
-                self._warn(f"{title}角色数小于1个，忽略该队伍")
-                continue
-            if len(set(units)) != len(units):
-                self._warn(f"{title}角色重复，忽略该队伍")
-                continue
-
-            not_own_unit = [u for u in units if int(u) not in client.data.unit]
-            if not_own_unit:
-                self._warn(f"{title}未持有：{', '.join([db.get_unit_name(int(u)) for u in not_own_unit])}")
-
-            change_rarity_list = []
-            unit_list = []
-            for unit, star in zip(units, stars):
-                unit = int(unit)
-                star = int(star)
-                if unit not in client.data.unit:
-                    continue
-                unit_data = client.data.unit[unit]
-                can_change_star = unit_data.unit_rarity == 5
-                now_star = unit_data.battle_rarity if unit_data.battle_rarity else unit_data.unit_rarity
-                if can_change_star and star != now_star:
-                    if star >= 3 and star <= 5 and now_star >= 3 and now_star <= 5:
-                        change_rarity = ChangeRarityUnit(unit_id=unit, battle_rarity=star)
-                        change_rarity_list.append(change_rarity)
-                    else:
-                        self._warn(f"{title}：{db.get_unit_name(unit)}星级无法{now_star} -> {star}")
-                relative_unit.add(unit)
-                unit_list.append(unit)
-
-            if change_rarity_list:
-                await client.unit_change_rarity(change_rarity_list)
-            if not unit_list:
-                self._warn(f"{title}没有可用的角色")
-            else:
-                await client.set_my_party(tab_number, party_number, 4, title, unit_list, change_rarity_list)
-                self._log(f"设置了{title}")
+            relative_unit.update(saved_units)
 
             party_number += 1
             if party_number == 21:
                 tab_number += 1
                 party_number = 1
 
+        await self._promote_party_units(client, relative_unit)
+
+    async def _set_team(self, client: pcrclient, tab_number: int, party_number: int, title: str,
+                        units: list, stars: list, label: int) -> list[int] | None:
+        if len(units) > 5:
+            self._warn(f"{title}角色数超过5个，忽略该队伍")
+            return None
+        if len(units) < 1:
+            self._warn(f"{title}角色数小于1个，忽略该队伍")
+            return None
+        if len(set(units)) != len(units):
+            self._warn(f"{title}角色重复，忽略该队伍")
+            return None
+
+        not_own_unit = [u for u in units if int(u) not in client.data.unit]
+        if not_own_unit:
+            self._warn(f"{title}未持有：{', '.join([db.get_unit_name(int(u)) for u in not_own_unit])}")
+
+        change_rarity_list = []
+        unit_list = []
+        for unit, star in zip(units, stars):
+            unit = int(unit)
+            star = int(star)
+            if unit not in client.data.unit:
+                continue
+            unit_data = client.data.unit[unit]
+            can_change_star = unit_data.unit_rarity == 5
+            now_star = unit_data.battle_rarity if unit_data.battle_rarity else unit_data.unit_rarity
+            if can_change_star and star != now_star:
+                if 3 <= star <= 5 and 3 <= now_star <= 5:
+                    change_rarity_list.append(ChangeRarityUnit(unit_id=unit, battle_rarity=star))
+                else:
+                    self._warn(f"{title}：{db.get_unit_name(unit)}星级无法{now_star} -> {star}")
+            unit_list.append(unit)
+
+        if change_rarity_list:
+            await client.unit_change_rarity(change_rarity_list)
+        if not unit_list:
+            self._warn(f"{title}没有可用的角色")
+        else:
+            await client.set_my_party(tab_number, party_number, label, title, unit_list, change_rarity_list)
+            self._log(f"设置了{title}")
+        return unit_list
+
+    async def _promote_party_units(self, client: pcrclient, relative_unit: set[int]):
         if await self.is_to_max():
             self.client = client
             for unit in relative_unit:
@@ -1289,11 +1302,27 @@ class SetMyParty(UnitController):
                                    target_unique1_level = db.unique_equipment_max_level[1] if len(self.unit.unique_equip_slot) > 0 else 0,
                                    target_unique2_level = db.unique_equipment_max_level[2] if len(self.unit.unique_equip_slot) > 1 else -1)
 
-@description('从指定面板的指定队开始设置，并调整星级。一行一个队伍，如\nD1 3小小甜心 星栞 4咲哈哈 琉璃 龙安')
+class PartySlotAction(Enum):
+    SKIP = 'SKIP'
+    CLEAR = 'CLEAR'
+
+
+@dataclass(frozen=True)
+class PartyTeam:
+    title: str
+    label: int
+    units: list[int]
+    stars: list[int]
+
+
+@description('从指定面板的指定队开始，一行一队，可用「队名:标签」覆盖默认标签。\n'
+             '例如 D1:行会 3小小甜心 星栞 4咲哈哈 琉璃 龙安。\n'
+             '空行或 SKIP 跳过一队。CLEAR 或 RESET [数量] 清空队伍。')
 @booltype("set_my_party2_to_max", "拉满", False)
+@singlechoice("set_my_party2_label", "默认队伍标签", DEFAULT_PARTY_LABEL, PARTY_LABEL_CHOICES)
 @texttype("set_my_party_text2", "队伍阵容", "")
-@inttype("party_start_num2", "初始队伍", 1, [i for i in range(1, 21)])
-@inttype("tab_start_num2", "初始面板", 1, [i for i in range(1, 7)])
+@inttype("party_start_num2", "初始队伍", 1, list(range(1, PARTIES_PER_TAB + 1)))
+@inttype("tab_start_num2", "初始面板", 1, list(range(1, PARTY_TAB_COUNT + 1)))
 @name('一键编队')
 class set_my_party2(SetMyParty):
 
@@ -1301,55 +1330,101 @@ class set_my_party2(SetMyParty):
         return self.get_config('set_my_party2_to_max')
 
     async def get_tab_party_number(self) -> Tuple[int, int]:
+        for key in ('tab_start_num2', 'party_start_num2'):
+            config = self.get_config_instance(key)
+            raw = config.get_raw_value()
+            if raw is not None and raw not in config.candidates:
+                raise AbortError(f'{config.desc}须为 1～{config.candidates[-1]}')
         return self.get_config('tab_start_num2'), self.get_config('party_start_num2')
 
-    async def get_teams(self):
-        set_my_party_text: str = self.get_config('set_my_party_text2')
-        lines = set_my_party_text.splitlines()
+    def _parse_slots(self, capacity: int) -> list[PartyTeam | PartySlotAction]:
+        raw_label = self.get_config_instance('set_my_party2_label').get_raw_value()
+        label = DEFAULT_PARTY_LABEL if raw_label is None else normalize_party_label(str(raw_label))
+        if label not in PARTY_LABEL_CHOICES:
+            raise AbortError(f'未知默认队伍标签「{label}」')
 
+        slots = []
         unknown_units = []
-        token = []
-
-        for line in lines:
-            msg = line.strip().split()
-            if get_id_from_name(msg[0]) or msg[0][0].isdigit() and get_id_from_name(msg[0][1:]):
-                title = "自定义编队"
+        for line_number, line in enumerate(self.get_config('set_my_party_text2').splitlines(), 1):
+            tokens = line.split()
+            command = tokens[0].upper() if tokens else 'SKIP'
+            count = 1
+            if command == 'SKIP':
+                slot = PartySlotAction.SKIP
+            elif command in ('CLEAR', 'RESET'):
+                if len(tokens) > 1:
+                    try:
+                        count = int(tokens[1]) if tokens[1].isdecimal() else 0
+                    except ValueError:
+                        count = 0
+                    if len(tokens) != 2 or count < 1:
+                        raise AbortError(f'第 {line_number} 行的 {command} 只接受一个正整数数量')
+                slot = PartySlotAction.CLEAR
             else:
-                title = msg[0]
-                del msg[0]
-            units = []
-            stars = []
-            while msg:
-                try:
-                    unit_name = msg[0]
+                slot = self._parse_team(tokens, label, line_number, unknown_units)
 
-                    unit = get_id_from_name(unit_name)
-                    if unit:
-                        units.append(unit * 100 + 1)
-                        stars.append(6 if unit * 100+1 in db.unit_to_pure_memory else 5)
-                    else:
-                        if unit_name[0].isdigit():
-                            star = int(unit_name[0])
-                            unit = get_id_from_name(unit_name[1:])
-                            if unit:
-                                units.append(unit * 100 + 1)
-                                stars.append(star)
-                            else:
-                                unknown_units.append(unit_name)
-                        else:
-                            unknown_units.append(unit_name)
-                    del msg[0]
-                except:
-                    unknown_units.append(msg[0])
-                    del msg[0]
-            token.append( (title, units, stars) )
+            if len(slots) + count > capacity:
+                raise AbortError(f'第 {line_number} 行超出队伍上限（{PARTY_TAB_COUNT} 个面板，每个 {PARTIES_PER_TAB} 队）')
+            slots.extend([slot] * count)
 
         if unknown_units:
             raise AbortError(f"未知昵称{', '.join(unknown_units)}")
-        if not token:
-            raise AbortError("无法识别任何编队")
+        if not slots:
+            raise AbortError('无法识别任何编队')
+        return slots
 
-        return token
+    @staticmethod
+    def _parse_team(tokens: list[str], label: str, line_number: int, unknown_units: list[str]) -> PartyTeam:
+        title = tokens[0]
+        label_separator = max(title.rfind(':'), title.rfind('：'))
+        if label_separator >= 0:
+            label = normalize_party_label(title[label_separator + 1:])
+            title = title[:label_separator]
+            if not title:
+                raise AbortError(f'第 {line_number} 行缺少队名')
+            if label not in PARTY_LABEL_CHOICES:
+                raise AbortError(f'第 {line_number} 行的队伍标签「{label}」未知')
+            members = tokens[1:]
+        else:
+            if parse_party_member(title) is not None:
+                title = "自定义编队"
+                members = tokens
+            else:
+                members = tokens[1:]
+
+        units = []
+        stars = []
+        for token in members:
+            member = parse_party_member(token)
+            if member is None:
+                unknown_units.append(token)
+                continue
+            unit, star = member
+            units.append(unit)
+            stars.append(star if star is not None else (6 if unit in db.unit_to_pure_memory else 5))
+        return PartyTeam(title, party_label_id(label, title), units, stars)
+
+    async def do_task(self, client: pcrclient):
+        tab, party = await self.get_tab_party_number()
+        start = (tab - 1) * PARTIES_PER_TAB + party - 1
+        slots = self._parse_slots(PARTY_TAB_COUNT * PARTIES_PER_TAB - start)
+        if all(slot is PartySlotAction.SKIP for slot in slots):
+            raise SkipError('所有队伍均已跳过')
+
+        relative_units = set()
+        for index, slot in enumerate(slots, start):
+            if slot is PartySlotAction.SKIP:
+                continue
+            tab_index, party_index = divmod(index, PARTIES_PER_TAB)
+            tab, party = tab_index + 1, party_index + 1
+            if slot is PartySlotAction.CLEAR:
+                await client.clear_my_party(tab, party)
+                self._log(f'清除了{tab}面板{party}队伍')
+            else:
+                saved_units = await self._set_team(client, tab, party, slot.title, slot.units, slot.stars, slot.label)
+                if saved_units:
+                    relative_units.update(saved_units)
+        await self._promote_party_units(client, relative_units)
 
 @description('从指定面板的指定队开始设置，并调整星级。若干行重复，标题+若干行角色ID	角色名字	角色等级	角色星级\n忽略角色名字和角色等级')
 @texttype("set_my_party_text", "队伍阵容", "")
