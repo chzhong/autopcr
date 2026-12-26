@@ -535,6 +535,8 @@ unique_equip_2_pure_memory_id = [
         119901, # 圣诞宫子
         119301, # 圣诞璃乃
         119201, # 圣诞真阳
+        114701, # 矛依未（新年）
+        115001, # 似似花（新年）
 ]
 @inttype('very_hard_sweep_daily_limit', "单项刷取次数上限(0为不限制)", 0, _HARD_SWEEP_LIMIT_CANDIDATES)
 @conditional_execution1("very_hard_sweep_run_time", ["vh庆典"])
