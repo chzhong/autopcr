@@ -7,6 +7,7 @@ from abc import abstractmethod, abstractproperty
 from ..model.error import *
 from ..model.enums import *
 from ..db.database import db
+from ..db.dbmgr import instance as master_db
 from .modulebase import Module, ModuleResult, eResultStatus
 from .config import ClanBattleStaminaConfig
 from .clan_battle_stamina import ClanBattleStamina, is_reserve_eve
@@ -149,6 +150,8 @@ class ModuleManager:
     async def do_task(self, config: dict, modules: List[Module], isAdminCall: bool = False, *, is_daily: bool = False) -> TaskResult:
         await db.enter_cache_scope()
         try:
+            if master_db.update_error:
+                raise DatabaseUpdateError(master_db.update_error)
             in_clan_battle = db.is_clan_battle_time()
             if in_clan_battle and self.is_clan_battle_forbidden() and not isAdminCall:
                 key = 'clan_battle' if not modules else modules[0].key
@@ -212,6 +215,13 @@ class ModuleManager:
                 self._daily_warnings.clear()
                 if activated:
                     client.deactivate()
+        except DatabaseUpdateError as error:
+            key = modules[0].key if modules else 'database'
+            name = modules[0].name if modules else '主数据库'
+            return TaskResult(
+                order=[key],
+                result={key: ModuleResult(name=name, status=eResultStatus.ERROR, log=str(error))},
+            )
         finally:
             await db.exit_cache_scope()
 

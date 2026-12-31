@@ -6,3 +6,6 @@ class AbortError(Exception):
 
 class PanicError(Exception): 
     pass
+
+class DatabaseUpdateError(PanicError):
+    pass

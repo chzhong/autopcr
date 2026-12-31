@@ -294,7 +294,7 @@ class Module:
             result.status = eResultStatus.PANIC
         except Exception as e:
             logger.exception(e)
-            result.log = str(e)
+            result.log = str(e).strip() or f"{type(e).__name__}（详情见 log/autopcr.log）"
             result.status = eResultStatus.ERROR
         finally:
             # 通用扫荡只返回停止标志，在模块结果中补上具体的策略原因。

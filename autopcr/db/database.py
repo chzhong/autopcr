@@ -3,6 +3,7 @@ import typing
 import asyncio
 import re
 from ..model.enums import eCampaignCategory, eParamType
+from ..model.error import DatabaseUpdateError
 from ..model.common import ExtraEquipInfo, ExtraEquipSubStatus, UnitData, eInventoryType, RoomUserItem, InventoryInfo
 from ..model.custom import ItemType, eDifficulty
 import datetime
@@ -35,7 +36,7 @@ class lazy_property(Generic[T]):
         instance._touch_cache_access()
         dbmgr = getattr(instance, "dbmgr", None)
         if dbmgr is None:
-            raise ValueError("数据库未初始化完成，请稍等片刻")
+            raise DatabaseUpdateError("数据库尚未就绪，请稍后重试。若持续失败，请查看 log/autopcr.log。")
         current_version = dbmgr.ver
         cached = getattr(instance, self.attr_name, None)
         cached_version = getattr(instance, self.version_attr, None)

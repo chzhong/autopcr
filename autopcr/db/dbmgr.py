@@ -1,8 +1,10 @@
 import os, json, re
 from typing import Dict, Pattern, Tuple
 from ..constants import CACHE_DIR, DATA_DIR
+from ..model.error import DatabaseUpdateError
 from .assetmgr import assetmgr
-from sqlalchemy import create_engine
+from .models import ClanBattlePeriod, QuestDatum, UnitDatum
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from ..util.logger import instance as logger
 
@@ -17,33 +19,58 @@ class dbmgr:
         self.ver = None
         self._dbpath = None
         self._engine = None
+        self.update_error = None
 
     async def update_db(self, mgr: assetmgr):
         ver = mgr.ver
-        self._dbpath = os.path.join(CACHE_DIR, 'db', f'{ver}.db')
-        if not os.path.exists(self._dbpath):
-            data = await mgr.db()
-            # 先写临时文件再原子改名，避免中途被打断时在最终路径上留下半截库
-            # 后缀不能是 .db，否则会被 db_start 的 glob 当成一个可用版本挑走
-            tmppath = f'{self._dbpath}.{os.getpid()}.tmp'
-            try:
-                with open(tmppath, 'wb') as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(tmppath, self._dbpath)
-            except OSError:
-                # 并发下别的进程可能已经落好同一版本，有完整的库可用就不必失败
-                if not os.path.exists(self._dbpath):
-                    raise
-                logger.warning(f'db version {ver} was provided by another process')
-            finally:
-                if os.path.exists(tmppath):
-                    os.remove(tmppath)
-            logger.info(f'db version {ver} updated')
-        self._engine = create_engine(f'sqlite:///{self._dbpath}')
+        path = os.path.join(CACHE_DIR, 'db', f'{ver}.db')
+        engine = None
+        try:
+            if not os.path.exists(path):
+                await self._download_db(mgr, path)
+            engine = create_engine(f'sqlite:///{path}')
+            self.unhash(engine)
+            # 部分名称缺失时 unhash 仍可能返回，确认启动和任务需要的核心表可读。
+            with engine.connect() as conn:
+                for model in (ClanBattlePeriod, QuestDatum, UnitDatum):
+                    conn.execute(select(model).limit(0)).close()
+        except Exception as error:
+            message = f'数据库更新错误（版本 {ver}），详情见 log/autopcr.log。'
+            if engine is not None:
+                engine.dispose()
+                message += (
+                    '彩虹表 data/rainbow.json 可能需要更新。'
+                    f'若彩虹表已更新但仍报错，请停止服务，删除 cache/db/{ver}.db 后重启。'
+                )
+            self.update_error = message
+            logger.exception('%s 缓存路径 %s', message, path)
+            raise DatabaseUpdateError(message) from error
+
+        if self._engine is not None:
+            self._engine.dispose()
+        self._engine = engine
+        self._dbpath = path
         self.ver = ver
-        self.unhash()
+        self.update_error = None
+        logger.info(f'db version {ver} ready')
+
+    async def _download_db(self, mgr: assetmgr, path: str):
+        data = await mgr.db()
+        # 临时文件使用 .tmp 后缀，下载未完成时不会被 db_start 当成可用版本。
+        tmppath = f'{path}.{os.getpid()}.tmp'
+        try:
+            with open(tmppath, 'wb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmppath, path)
+        except OSError:
+            if not os.path.exists(path):
+                raise
+            logger.warning(f'db version {mgr.ver} was provided by another process')
+        finally:
+            if os.path.exists(tmppath):
+                os.remove(tmppath)
 
     def session(self) -> Session:
         return Session(self._engine)
@@ -67,10 +94,10 @@ class dbmgr:
         pattern = "|".join(sorted((re.escape(hashed) for hashed in mapping), key=len, reverse=True))
         return mapping, re.compile(pattern)
 
-    def unhash(self):
+    def unhash(self, engine):
         rainbow_json = os.path.join(DATA_DIR, 'rainbow.json')
         if not os.path.exists(rainbow_json):
-            logger.error("Rainbow table not found, unhashing skipped.")
+            logger.error("找不到彩虹表 %s，请更新 data/rainbow.json。", rainbow_json)
             return
 
         with open(rainbow_json, 'r') as f:
@@ -82,7 +109,7 @@ class dbmgr:
             return pattern.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
 
         logger.info("Start Unhashing DB.")
-        with self._engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
             schema_version = conn.exec_driver_sql("PRAGMA schema_version").scalar()
             rows = conn.exec_driver_sql(
                 "SELECT rowid, type, name, tbl_name, sql FROM sqlite_master"
@@ -104,7 +131,7 @@ class dbmgr:
                     renamed_tables += 1
 
             if unresolved_tables:
-                logger.warning(f"{unresolved_tables} tables missing from rainbow table, left hashed.")
+                logger.warning("有 %d 张表未能还原，彩虹表 data/rainbow.json 可能需要更新。", unresolved_tables)
 
             if not updates:
                 logger.info("DB is already unhashed, nothing to do.")
@@ -131,7 +158,7 @@ class dbmgr:
             conn.exec_driver_sql("ANALYZE")
 
         # 连接池里可能还留着 schema 已过期的连接
-        self._engine.dispose()
+        engine.dispose()
         logger.info(f"Unhashing complete, {renamed_tables} tables restored.")
 
 
