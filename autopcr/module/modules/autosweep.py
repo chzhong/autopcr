@@ -231,7 +231,8 @@ class simple_demand_sweep_base(Module):
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]: ...
     def get_need_quest(self, token: ItemType) -> List[QuestDatum]: ...
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int: ...
+    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
+        return client.data.get_quest_daily_limit(quest_id)
 
     async def do_task(self, client: pcrclient):
 
@@ -416,9 +417,6 @@ class smart_hard_sweep(limited_demand_sweep_base):
                 ids.add(q.quest_id)
         return ids
 
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 3
-
 @inttype('shiori_sweep_daily_limit', "单项刷取次数上限(0为不限制)", 0, _SHIORI_SWEEP_LIMIT_CANDIDATES)
 @singlechoice('shiori_sweep_gap_limit', "盈余阈值", 10, [0, 5, 10])
 @conditional_not_execution("shiori_sweep_not_run_time", ["n3", 'n4及以上'])
@@ -461,9 +459,6 @@ class smart_shiori_sweep(limited_demand_sweep_base):
             for q in quests:
                 ids.add(q.quest_id)
         return ids
-
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 5
 
 unique_equip_2_pure_memory_id = [
         107701, # 水女仆
@@ -577,9 +572,6 @@ class mirai_very_hard_sweep(limited_demand_sweep_base):
                 ids.add(q.quest_id)
         return ids
 
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 5 if db.is_shiori_quest(quest_id) else 3
-
 class UniqueEquip1SPMemory():
     class Type(IntEnum):
         Present = 0
@@ -684,9 +676,6 @@ class mirai_sp1_h_sweep(limited_demand_sweep_base):
                 ids.add(q.quest_id)
         return ids
 
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 3
-
 @inttype('mirai_sp1_shiori_sweep_daily_limit', "单项刷取次数上限(0为不限制)", 0, _SHIORI_SWEEP_LIMIT_CANDIDATES)
 @conditional_not_execution("mirai_sp1_shiori_sweep_not_run_time", ["n3", 'n4及以上'])
 @conditional_execution1("mirai_sp1_shiori_sweep_run_time", ["无庆典"])
@@ -722,17 +711,13 @@ class mirai_sp1_shiori_sweep(limited_demand_sweep_base):
                 ids.add(q.quest_id)
         return ids
 
-    def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        return 5
-
 @singlechoice("vh_sweep_campaign_times", "庆典次数", 3, [0, 3, 6])
 @singlechoice("vh_sweep_times", "非庆典次数", 3, [0, 3, 6])
-@description('根据纯净碎片缺口智能刷vh图')
+@description('根据纯净碎片缺口智能刷vh图。选择3表示不重置，选择6表示重置1次。')
 @name('智能刷very hard图')
 @default(True)
 @tag_stamina_consume
 class smart_very_hard_sweep(simple_demand_sweep_base):
-    times: int = -1
 
     async def get_need_list(self, client: pcrclient) -> List[Tuple[ItemType, int]]:
         need_list = client.data.get_pure_memory_demand_gap()
@@ -746,12 +731,9 @@ class smart_very_hard_sweep(simple_demand_sweep_base):
         return db.pure_memory_quest.get(token, [])
 
     def get_max_times(self, client: pcrclient, quest_id: int) -> int:
-        if self.times == -1:
-            if not client.data.is_very_hard_quest_campaign():
-                self.times = self.get_config('vh_sweep_times')
-            else:
-                self.times = self.get_config('vh_sweep_campaign_times')
-        return self.times
+        key = 'vh_sweep_campaign_times' if client.data.is_very_hard_quest_campaign() else 'vh_sweep_times'
+        rounds = self.get_config(key) // 3
+        return rounds * client.data.get_quest_daily_limit(quest_id)
 
 class DIY_sweep(Module):
     warn = False
@@ -1063,7 +1045,6 @@ class TalentSweep(DIY_sweep):
     async def get_start_quest(self, client: pcrclient) -> List[Tuple[int, int]]:
         recovery_areas: List[int] = self.get_recovery_areas()
         no_max_no_sweep: List[int] = self.get_no_max_no_sweep_areas()
-        daily_clear_limit_count = client.data.settings.talent_quest.daily_clear_limit_count
         ret = []
         for area_id in db.talent_quest_area_data:
             talent_id = db.talent_quest_area_data[area_id].talent_id
@@ -1078,8 +1059,9 @@ class TalentSweep(DIY_sweep):
                 self._warn(f"不扫荡非最高的{db.get_quest_name(max_sweepable_quest)}关卡")
                 self._log(f"如欲扫荡，请通过最高关卡或移除{talent_name}的非最高不扫荡")
                 continue
-            recover = talent_id in recovery_areas
-            ret.append((max_sweepable_quest, daily_clear_limit_count * (1 + recover * client.data.settings.talent_quest.recovery_max_count)))
+            daily_limit = client.data.get_quest_daily_limit(max_sweepable_quest)
+            resets = client.data.recover_max_time(max_sweepable_quest) if talent_id in recovery_areas else 0
+            ret.append((max_sweepable_quest, daily_limit * (1 + resets)))
         return ret
 
 @description('''

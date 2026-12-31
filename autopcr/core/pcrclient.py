@@ -1766,7 +1766,6 @@ class pcrclient(apiclient):
                 quest_id = quest,
                 daily_clear_count = 0,
             ))
-            qinfo.__dict__['daily_recovery_count'] = 0
         else:
             if not quest in self.data.quest_dict:
                 raise AbortError(f"任务{name}未通关或不存在")
@@ -1775,13 +1774,8 @@ class pcrclient(apiclient):
             if qinfo.clear_flg != 3: # 怎么会少一个a
                 raise AbortError(f"任务{name}未三星")
 
-        info = db.quest_info[quest]
-        if db.is_talent_quest(quest): # fix
-            setattr(info, 'daily_limit', self.data.settings.talent_quest.daily_clear_limit_count)
-        elif db.is_abyss_quest(quest):
-            setattr(info, 'daily_limit', self.data.settings.abyss.daily_clear_limit_count)
-
-        if info.daily_limit and is_total:
+        daily_limit = self.data.get_quest_daily_limit(quest)
+        if daily_limit and is_total:
             times -= qinfo.daily_clear_count
         if self.quest_skip_remaining is not None:
             times = min(times, self.quest_skip_remaining)
@@ -1789,7 +1783,8 @@ class pcrclient(apiclient):
         result: List[InventoryInfo] = []
         clear_count = 0
         cost = self.quest_stamina_cost(quest)
-        async def skip(times: int, *, allow_recovery: bool = True) -> Tuple[bool, List[InventoryInfo]]:
+
+        async def skip(times: int, reset: bool = False, *, allow_recovery: bool = True) -> Tuple[bool, List[InventoryInfo]]:
             if times <= 0:
                 return False, []
             while self.data.stamina < cost * times:
@@ -1797,6 +1792,12 @@ class pcrclient(apiclient):
                     await self.recover_stamina()
                 else:
                     return True, []
+            # 确认体力足够扫荡后再消耗宝石重置。
+            if reset:
+                if db.is_talent_quest(quest):
+                    await self.talent_quest_recovery_challenge(db.get_talent_id_from_quest_id(quest))
+                else:
+                    await self.recover_challenge(quest)
             if db.is_shiori_quest(quest):
                 event = db.quest_to_event[quest].event_id
                 resp = await self.shiori_quest_skip(event, quest, times)
@@ -1830,7 +1831,7 @@ class pcrclient(apiclient):
                 result = result + resp.bonus_reward_list
             return False, result
 
-        async def skip_with_budget(times: int) -> Tuple[bool, List[InventoryInfo]]:
+        async def skip_with_budget(times: int, reset: bool = False) -> Tuple[bool, List[InventoryInfo]]:
             # 预算只决定批次大小和是否回体，实际请求和次数统计仍由 skip 完成。
             assert budget is not None
             rewards = []
@@ -1838,37 +1839,35 @@ class pcrclient(apiclient):
                 batch = budget.limit_batch(times, cost)
                 if batch <= 0:
                     return True, rewards
-                stopped, batch_rewards = await skip(batch, allow_recovery=budget.can_recover_stamina())
+                stopped, batch_rewards = await skip(batch, reset, allow_recovery=budget.can_recover_stamina())
                 rewards.extend(batch_rewards)
                 if stopped:
                     return True, rewards
+                # 同一轮挑战次数只在首个成功批次前重置一次。
+                reset = False
                 # 成功记账后，按最新状态计算余下的扫荡次数。
                 times -= batch
             return False, rewards
 
         run_skip = skip if budget is None else skip_with_budget
         no_stamina = False
-        if info.daily_limit:
-            max_times = ((self.data.recover_max_time(quest) if recover else 0) + 1) * info.daily_limit - qinfo.daily_clear_count
+        if daily_limit:
+            max_times = ((self.data.recover_max_time(quest) if recover else 0) + 1) * daily_limit - qinfo.daily_clear_count
             times = min(times, max_times)
             if times <= 0:
                 raise SkipError(f"任务{name}已达最大次数")
-            remain = info.daily_limit * (qinfo.daily_recovery_count + 1) - qinfo.daily_clear_count
+            recovery_count = getattr(qinfo, 'daily_recovery_count', 0) or 0
+            remain = daily_limit * (recovery_count + 1) - qinfo.daily_clear_count
+            if remain < 0:
+                raise SkipError(f"任务{name}已挑战次数超出当前上限，跳过重置")
             while times > 0:
-                if remain == 0:
-                    # 体力策略已不允许扫荡时，连关卡次数也不购买。
-                    if budget is not None and budget.limit_batch(1, cost) <= 0:
-                        no_stamina = True
-                        break
-                    if db.is_talent_quest(quest):
-                        await self.talent_quest_recovery_challenge(db.get_talent_id_from_quest_id(quest))
-                    else:
-                        await self.recover_challenge(quest)
-                    remain = info.daily_limit
+                reset = remain == 0
+                if reset:
+                    remain = daily_limit
                 t = min(times, remain)
-                no_stamina, resp = await run_skip(t)
+                no_stamina, resp = await run_skip(t, reset)
                 # 预算可能允许先完成部分扫荡，再要求停止，已获得的奖励仍要保留。
-                result = result + resp
+                result.extend(resp)
                 if no_stamina:
                     break
 

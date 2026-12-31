@@ -87,6 +87,7 @@ class StaminaIntegrationTest(unittest.IsolatedAsyncioTestCase):
             recover_stamina_exec_count=0,
             settings=SimpleNamespace(quest=SimpleNamespace(recovery_time=360)),
             quest_dict={q: SimpleNamespace(clear_flg=3) for q in QUESTS},
+            get_quest_daily_limit=lambda q: db.quest_info[q].daily_limit,
             get_quest_stamina_half_campaign_times=lambda q: 100,
             is_quest_sweepable=lambda q: True,
         )
@@ -332,6 +333,45 @@ class StaminaIntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.client.quest_skip.side_effect = reward_skip
         rewards, clears, stopped = await self.sweep(QUESTS[0], 3)
         self.assertEqual((rewards, clears, stopped), (['reward'], 1, True))
+
+    async def test_quest_budget_resets_once_for_a_split_round(self):
+        quest = QUESTS[0]
+        self.client.data.get_quest_daily_limit = lambda q: 4
+        self.client.data.quest_dict[quest].daily_clear_count = 4
+        self.client.data.recover_max_time = lambda q: 1
+        self.client.recover_challenge = AsyncMock()
+        budget = SimpleNamespace(
+            limit_batch=Mock(return_value=1), can_recover_stamina=Mock(return_value=False), record_spend=Mock(),
+        )
+
+        _, clears, stopped = await self.client.quest_skip_aware(quest, 3, recover=True, budget=budget)
+
+        self.assertEqual((clears, stopped), (3, False))
+        self.client.recover_challenge.assert_awaited_once_with(quest)
+        self.assertEqual(self.client.quest_skip.await_count, 3)
+
+    async def test_quest_reset_waits_for_sweepable_batch(self):
+        quest = QUESTS[0]
+        self.client.data.get_quest_daily_limit = lambda q: 4
+        self.client.data.quest_dict[quest].daily_clear_count = 4
+        self.client.data.recover_max_time = lambda q: 1
+        self.client.recover_challenge = AsyncMock()
+        self.client.data.stamina = 0
+        budget = SimpleNamespace(
+            limit_batch=Mock(return_value=1), can_recover_stamina=Mock(return_value=False), record_spend=Mock(),
+        )
+
+        for active_budget in (None, budget):
+            with self.subTest(budget=active_budget is not None):
+                _, clears, stopped = await self.client.quest_skip_aware(quest, 1, recover=True, budget=active_budget)
+                self.assertEqual((clears, stopped), (0, True))
+
+        self.client.data.stamina = 100
+        budget.limit_batch.return_value = 0
+        _, clears, stopped = await self.client.quest_skip_aware(quest, 1, recover=True, budget=budget)
+        self.assertEqual((clears, stopped), (0, True))
+        self.client.recover_challenge.assert_not_awaited()
+        self.client.quest_skip.assert_not_awaited()
 
     async def test_reserve_alone_obeys_zen_until_cp_full(self):
         self.policy(allow=False)

@@ -235,7 +235,7 @@ tool_modules = ModuleList(
         missing_emblem,
         get_clan_support_unit,
         clear_my_party,
-        remove_cb_ex_equip,
+        remove_ex_equip,
         remove_cb_support,
         redeem_unit_swap,
 
