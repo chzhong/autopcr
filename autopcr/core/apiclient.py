@@ -1,9 +1,12 @@
 from re import search
+from urllib.parse import urlsplit
+from pydantic import ValidationError
 
 from ..model.error import PanicError
 
 from .base import Container
 from ..model.modelbase import *
+from ..model.sdkrequests import SourceIniGetMaintenanceStatusRequest, SourceIniIndexRequest
 from asyncio import Lock
 from typing import Tuple, TypeVar
 from msgpack import packb, unpackb
@@ -14,10 +17,39 @@ from hashlib import md5
 from Crypto.Cipher import AES
 from base64 import b64encode, b64decode
 from .sdkclient import sdkclient
-from ..constants import refresh_headers, DEBUG_LOG, MAX_API_RUNNING
+from ..constants import CLIENT_VERSION_CACHE, DEFAULT_APP_VERSION, refresh_headers, DEBUG_LOG, MAX_API_RUNNING
 import time, datetime
 import json
 from ..util.logger import instance as logger
+
+
+def _store_url_hint(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return '空字符串' if value == '' else type(value).__name__
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return '无效 URL'
+    # 只记录域名和末尾路径段，排查 APK 文件名格式时不需要查询参数。
+    return f'{url.hostname or "-"}/{url.path.rsplit("/", 1)[-1][:160]}'
+
+
+def _log_client_version_response(endpoint: str, payload: object):
+    root = payload if isinstance(payload, dict) else {}
+    headers = root.get('data_headers')
+    headers = headers if isinstance(headers, dict) else {}
+    data = root.get('data')
+    data = data if isinstance(data, dict) else {}
+    error = data.get('server_error')
+    store_urls = {
+        section: _store_url_hint(fields['store_url'])
+        for section, fields in (('data_headers', headers), ('data', data), ('root', root))
+        if 'store_url' in fields
+    }
+    server_status = error.get('status') if isinstance(error, dict) else None
+    logger.info('[client-version] 响应 endpoint=%s result_code=%r server_status=%r store_url=%r',
+                endpoint, headers.get('result_code'), server_status, store_urls)
+
 
 class ApiException(Exception):
 
@@ -110,20 +142,36 @@ class apiclient(Container["apiclient"]):
         request.viewer_id = b64encode(apiclient._encrypt(str(self.viewer_id).encode('utf8'), key)).decode('ascii') if request.crypted else str(self.viewer_id)
 
         urlroot = self.servers[self.active_server]
+        version_check = isinstance(request, (SourceIniIndexRequest, SourceIniGetMaintenanceStatusRequest))
+        if version_check:
+            logger.info('[client-version] 请求 endpoint=%s server=%s device=%s app_ver=%r default=%s',
+                        request.url, _store_url_hint(urlroot), self._headers.get('DEVICE'),
+                        self._headers.get('APP-VER'), DEFAULT_APP_VERSION)
         
+        http_status = None
+        stage = '请求'
         try:
             resp = await aiorequests.post(urlroot + request.url, data=apiclient._pack(request.model_dump(by_alias=True), key) if request.crypted else
                 request.model_dump_json(by_alias=True).encode('utf8'), headers=self._headers, timeout=10)
 
-            if resp.status_code != 200:
+            http_status = resp.status_code
+            if http_status != 200:
                 raise NetworkException
 
+            stage = '读取响应'
             response0 = await resp.content
             apiclient._local_time = time.time()
 
+            stage = '解析响应'
             response0 = apiclient._unpack(response0)[0] if request.crypted else loads(response0)
-        except:
+        except BaseException as error:
+            if version_check:
+                logger.warning('[client-version] %s失败 endpoint=%s http_status=%s error=%s',
+                               stage, request.url, http_status, type(error).__name__)
             raise NetworkException
+
+        if version_check:
+            _log_client_version_response(request.url, response0)
 
         cls = request.response_type
 
@@ -138,7 +186,13 @@ class apiclient(Container["apiclient"]):
                 fp.write(json.dumps(dict(resp.headers), indent=4, ensure_ascii=False) + '\n')
                 fp.write(json.dumps(response0, indent=4, ensure_ascii=False) + '\n')
 
-        response: Response[TResponse] = Response[cls].model_validate(response1)
+        try:
+            response: Response[TResponse] = Response[cls].model_validate(response1)
+        except ValidationError as error:
+            if version_check:
+                logger.warning('[client-version] 响应字段校验失败 endpoint=%s errors=%d',
+                               request.url, len(error.errors()))
+            raise
 
         # with open('req.log', 'a') as fp:
            # fp.write(f'{self.name} requested {request.__class__.__name__} at /{request.url}\n')
@@ -161,14 +215,22 @@ class apiclient(Container["apiclient"]):
         if response.data_headers.viewer_id:
             self.viewer_id = int(response.data_headers.viewer_id)
 
-        if r"source_ini/get_maintenance_status?format=json" == request.url and "store_url" in response0['data_headers']:
-            match = search(r'(?<=gzlj_)(\d+\.\d+\.\d+)', response0['data_headers']["store_url"])
+        if isinstance(request, SourceIniGetMaintenanceStatusRequest) and 'store_url' in response0['data_headers']:
+            store_url = response0['data_headers']['store_url']
+            match = search(r'(?<=gzlj_)(\d+\.\d+\.\d+)', store_url) if isinstance(store_url, str) else None
             if not match:
+                logger.warning('[client-version] 无法从安装包地址提取版本 app_ver=%r store_url=%r',
+                               self._headers.get('APP-VER'), _store_url_hint(store_url))
                 raise ValueError("无法解析版本号，请手动修改 constants.py 的 DEFAULT_APP_VERSION")
             version = match.group(1)
+            try:
+                refresh_headers(version)
+            except OSError as error:
+                logger.warning('[client-version] 缓存写入失败 version=%s path=%s error=%s errno=%s',
+                               version, CLIENT_VERSION_CACHE, type(error).__name__, error.errno)
+                raise
             self._headers['APP-VER'] = version
-            refresh_headers(version)
-            logger.info(f"版本已更新至{version}")
+            logger.info('[client-version] 版本已更新至 %s path=%s', version, CLIENT_VERSION_CACHE)
             raise ApiException(f"版本已更新:{version}",
                                response.data.server_error.status,
                                response.data_headers.result_code

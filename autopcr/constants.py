@@ -29,6 +29,7 @@ SUPERUSER = str(os.getenv("AUTOPCR_SERVER_SUPERUSER", ""))
 
 ROOT_DIR = os.path.join(os.path.dirname(__file__), '..')
 CACHE_DIR = os.path.join(ROOT_DIR, './cache/')
+CLIENT_VERSION_CACHE = os.path.join(CACHE_DIR, 'version.txt')
 RESULT_DIR = os.path.join(ROOT_DIR, './result/')
 DATA_DIR = os.path.join(ROOT_DIR, './data/')
 CONFIG_PATH = os.path.join(CACHE_DIR, './http_server/') 
@@ -92,12 +93,12 @@ IOS_HEADERS = {
 
 def refresh_headers(version: str = None):
     if version is not None:
-        with open(os.path.join(CACHE_DIR, 'version.txt'), 'w', encoding='utf-8') as f:
+        with open(CLIENT_VERSION_CACHE, 'w', encoding='utf-8') as f:
             f.write(version)
             VERSION = version
     else:
         try:
-            with open(os.path.join(CACHE_DIR, 'version.txt'), 'r', encoding='utf-8') as f:
+            with open(CLIENT_VERSION_CACHE, 'r', encoding='utf-8') as f:
                 VERSION = f.read()
         except FileNotFoundError:
             refresh_headers(DEFAULT_APP_VERSION)
